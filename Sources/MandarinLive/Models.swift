@@ -126,6 +126,7 @@ struct TranscriptEntry: Identifiable, Codable, Hashable {
     let pinyinFull: String
     let tokens: [AnnotatedToken]
     var translation: String
+    var translatedBy: String?
     var isSaved: Bool
 
     init(
@@ -135,6 +136,7 @@ struct TranscriptEntry: Identifiable, Codable, Hashable {
         pinyinFull: String,
         tokens: [AnnotatedToken],
         translation: String = "",
+        translatedBy: String? = nil,
         isSaved: Bool = false
     ) {
         self.id = id
@@ -143,6 +145,7 @@ struct TranscriptEntry: Identifiable, Codable, Hashable {
         self.pinyinFull = pinyinFull
         self.tokens = tokens
         self.translation = translation
+        self.translatedBy = translatedBy
         self.isSaved = isSaved
     }
 }

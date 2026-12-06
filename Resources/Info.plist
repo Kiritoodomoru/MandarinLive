@@ -32,5 +32,12 @@
     <string>MandarinLive uses Apple Speech Recognition to transcribe spoken Mandarin from your system audio into Chinese characters and Pinyin.</string>
     <key>NSScreenCaptureUsageDescription</key>
     <string>MandarinLive captures system audio directly from your Mac (no microphone) to transcribe and translate Mandarin in real time.</string>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+    </dict>
 </dict>
 </plist>

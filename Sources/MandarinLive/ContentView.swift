@@ -6,6 +6,7 @@ struct ContentView: View {
     @ObservedObject var viewModel: AppViewModel
     @State private var selectedTab: StudyTab = .transcript
     @State private var copiedExportNotice: Bool = false
+    @State private var showTranslationSettings: Bool = false
 
     enum StudyTab: String, CaseIterable, Identifiable {
         case transcript = "Live Transcript"
@@ -49,6 +50,9 @@ struct ContentView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .translationTask(viewModel.translationConfiguration) { session in
             await viewModel.runTranslationLoop(using: session)
+        }
+        .sheet(isPresented: $showTranslationSettings) {
+            TranslationSettingsView(viewModel: viewModel)
         }
     }
 
@@ -131,7 +135,32 @@ struct ContentView: View {
                     }
                 }
                 .labelsHidden()
-                .frame(width: 105)
+                .frame(width: 100)
+
+                Divider().frame(height: 16)
+
+                // Translation Service Selector + Settings button
+                HStack(spacing: 4) {
+                    Picker("Service", selection: Binding(
+                        get: { viewModel.translationSettings.primaryProvider },
+                        set: { viewModel.selectPrimaryProvider($0) }
+                    )) {
+                        ForEach(TranslationProvider.allCases) { provider in
+                            Text(provider.shortName).tag(provider)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 96)
+                    .help("Primary translation service (\(viewModel.activeServiceSummary))")
+
+                    Button {
+                        showTranslationSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Configure AI API, Local LLM, and Fallback translation services")
+                }
 
                 Divider().frame(height: 16)
 
@@ -251,6 +280,36 @@ struct ContentView: View {
                 }
 
                 Spacer()
+
+                // Active translation service / fallback status pill
+                Button {
+                    showTranslationSettings = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: viewModel.lastUsedFallback
+                              ? "exclamationmark.arrow.trianglehead.counterclockwise.rotate.90"
+                              : viewModel.translationSettings.primaryProvider.systemImage)
+                            .font(.caption2)
+                        Text(viewModel.lastUsedFallback
+                             ? "Fallback: \(viewModel.lastUsedProvider?.shortName ?? "")"
+                             : viewModel.activeServiceSummary)
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(viewModel.lastUsedFallback
+                                  ? Color.orange.opacity(0.16)
+                                  : Color.secondary.opacity(0.12))
+                    )
+                    .foregroundStyle(viewModel.lastUsedFallback ? .orange : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help(viewModel.lastUsedFallback
+                      ? "Primary failed (\(viewModel.lastFallbackReason ?? "error")). Click to configure."
+                      : "Active translation service: \(viewModel.activeServiceSummary). Click to configure.")
 
                 if viewModel.showPinyin && viewModel.colorCodeTones {
                     ToneLegendView()
@@ -407,6 +466,7 @@ struct ContentView: View {
                                 colorCodeTones: viewModel.colorCodeTones,
                                 showTranslation: viewModel.showTranslation,
                                 onToggleSave: { viewModel.toggleSave(entry: entry) },
+                                onRetranslate: { viewModel.retranslateEntry(entry) },
                                 onCopy: { viewModel.copyEntryToClipboard(entry) },
                                 onDelete: { viewModel.deleteEntry(entry) }
                             )
@@ -425,6 +485,7 @@ struct TranscriptRowCard: View {
     let colorCodeTones: Bool
     let showTranslation: Bool
     let onToggleSave: () -> Void
+    let onRetranslate: () -> Void
     let onCopy: () -> Void
     let onDelete: () -> Void
 
@@ -457,6 +518,13 @@ struct TranscriptRowCard: View {
                     .buttonStyle(.borderless)
                     .help(entry.isSaved ? "Remove from Saved Phrases" : "Save phrase for study")
 
+                    Button(action: onRetranslate) {
+                        Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                    .help("Re-translate with current service")
+
                     Button(action: onCopy) {
                         Image(systemName: "doc.on.doc")
                             .foregroundStyle(.secondary)
@@ -474,9 +542,25 @@ struct TranscriptRowCard: View {
             }
 
             if showTranslation {
-                Text(entry.translation.isEmpty ? "Translating…" : entry.translation)
-                    .font(.callout)
-                    .foregroundStyle(entry.translation.isEmpty ? .tertiary : .secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(entry.translation.isEmpty ? "Translating…" : entry.translation)
+                        .font(.callout)
+                        .foregroundStyle(entry.translation.isEmpty ? .tertiary : .secondary)
+
+                    if let translatedBy = entry.translatedBy, !translatedBy.isEmpty {
+                        Text(translatedBy)
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule()
+                                    .fill(translatedBy.contains("Fallback") || translatedBy == "Error"
+                                          ? Color.orange.opacity(0.15)
+                                          : Color.secondary.opacity(0.12))
+                            )
+                            .foregroundStyle(translatedBy.contains("Fallback") || translatedBy == "Error" ? .orange : .secondary)
+                    }
+                }
             }
         }
         .padding(12)

@@ -55,9 +55,22 @@ final class AppViewModel: ObservableObject {
     @Published var translationConfiguration: TranslationSession.Configuration?
     @Published var translationReady: Bool = false
 
+    // MARK: - Translation Service Settings & Status
+    @Published var translationSettings: TranslationSettings = TranslationSettings.load() {
+        didSet {
+            guard translationSettings != oldValue else { return }
+            translationSettings.save()
+        }
+    }
+    @Published var lastUsedProvider: TranslationProvider?
+    @Published var lastUsedFallback: Bool = false
+    @Published var lastFallbackReason: String?
+
     // MARK: - Private Services
     private let audioCapture = SystemAudioCapture()
     private let speechRecognizer = MandarinSpeechRecognizer()
+    private let appleTranslationBridge = AppleTranslationBridge()
+    private lazy var translationRouter = TranslationRouter(appleBridge: appleTranslationBridge)
 
     private struct TranslationJob {
         let entryID: UUID? // nil = live partial caption
@@ -65,6 +78,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private var translationContinuation: AsyncStream<TranslationJob>.Continuation?
+    private var translationWorkerTask: Task<Void, Never>?
     private var liveTranslateDebounceTask: Task<Void, Never>?
     private var lastLiveTranslatedText: String = ""
 
@@ -81,6 +95,7 @@ final class AppViewModel: ObservableObject {
         speechAuthStatus = MandarinSpeechRecognizer.authorizationStatus()
         loadSavedPhrases()
         wireCallbacks()
+        startTranslationWorker()
         rebuildTranslationConfiguration()
         Task {
             await refreshSourcesAndPermissions()
@@ -250,7 +265,7 @@ final class AppViewModel: ObservableObject {
         speechRecognizer.start(dialect: dialect, preferOnDevice: preferOnDeviceSpeech)
     }
 
-    // MARK: - Translation Loop (Apple Translation Framework)
+    // MARK: - Translation Loop & Service Routing
 
     func rebuildTranslationConfiguration() {
         translationReady = false
@@ -260,67 +275,146 @@ final class AppViewModel: ObservableObject {
         )
     }
 
-    /// Runs inside SwiftUI's `.translationTask(viewModel.translationConfiguration)` modifier.
+    /// Runs inside SwiftUI's `.translationTask(viewModel.translationConfiguration)` modifier
+    /// to keep Apple's `TranslationSession` alive for both Primary and Fallback Apple Translation.
     func runTranslationLoop(using session: TranslationSession) async {
-        // Prepare offline language pack (prompts macOS download sheet automatically if needed)
-        do {
-            try await session.prepareTranslation()
-        } catch {
-            // Even if prepare throws, individual translate calls will report a clear status
-        }
         translationReady = true
-
-        // Translate any untranslated entries already in the list
+        // Kick off any untranslated entries that were waiting on Apple Translation
         for entry in entries where entry.translation.isEmpty {
-            await translateAndStore(text: entry.chinese, entryID: entry.id, using: session)
+            translationContinuation?.yield(TranslationJob(entryID: entry.id, text: entry.chinese))
         }
+        await appleTranslationBridge.runSessionLoop(using: session)
+        translationReady = false
+    }
 
+    private func startTranslationWorker() {
+        translationWorkerTask?.cancel()
         let stream = AsyncStream<TranslationJob> { continuation in
             self.translationContinuation = continuation
         }
-
-        for await job in stream {
-            if Task.isCancelled { break }
-            await translateAndStore(text: job.text, entryID: job.entryID, using: session)
+        translationWorkerTask = Task { [weak self] in
+            for await job in stream {
+                if Task.isCancelled { break }
+                guard let self else { break }
+                await self.translateAndStore(text: job.text, entryID: job.entryID)
+            }
         }
     }
 
-    private func translateAndStore(text: String, entryID: UUID?, using session: TranslationSession) async {
+    private func translateAndStore(text: String, entryID: UUID?) async {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+
+        let currentSettings = translationSettings
+        let currentDialect = dialect
+        let currentTarget = targetLanguage
+
         do {
-            let response = try await session.translate(trimmed)
+            let outcome = try await translationRouter.translate(
+                text: trimmed,
+                sourceDialect: currentDialect,
+                targetLanguage: currentTarget,
+                settings: currentSettings
+            )
+
+            lastUsedProvider = outcome.usedProvider
+            lastUsedFallback = outcome.usedFallback
+            lastFallbackReason = outcome.primaryErrorDescription
+
+            let badgeLabel = outcome.usedFallback
+                ? "\(outcome.usedProvider.shortName) (Fallback)"
+                : outcome.usedProvider.shortName
+
             if let entryID {
                 if let idx = entries.firstIndex(where: { $0.id == entryID }) {
-                    entries[idx].translation = response.targetText
+                    entries[idx].translation = outcome.translatedText
+                    entries[idx].translatedBy = badgeLabel
                     if entries[idx].isSaved {
                         persistSavedPhrases()
                     }
                 }
             } else {
-                // Only update live translation if the live caption hasn't been cleared
                 if !liveChinese.isEmpty {
-                    liveTranslation = response.targetText
+                    liveTranslation = outcome.translatedText
                 }
             }
         } catch {
+            if Task.isCancelled { return }
+            let errText = "Translation failed: \(error.localizedDescription)"
             if let entryID, let idx = entries.firstIndex(where: { $0.id == entryID }) {
-                if entries[idx].translation.isEmpty {
-                    entries[idx].translation = "Translation unavailable (download Chinese–\(targetLanguage.displayName) pack in System Settings → General → Language & Region → Translation Languages)"
-                }
+                entries[idx].translation = errText
+                entries[idx].translatedBy = "Error"
+            } else if !liveChinese.isEmpty {
+                liveTranslation = errText
             }
         }
     }
 
     private func scheduleLiveTranslation(for text: String) {
+        // For AI API or Local LLM, respect user preference on whether to translate live partial captions
+        if translationSettings.primaryProvider != .apple && !translationSettings.translateLivePartialsForLLM {
+            return
+        }
+
         liveTranslateDebounceTask?.cancel()
+        let debounceNs: UInt64 = translationSettings.primaryProvider == .apple ? 420_000_000 : 750_000_000
         liveTranslateDebounceTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 420_000_000)
+            try? await Task.sleep(nanoseconds: debounceNs)
             guard !Task.isCancelled, let self else { return }
             guard text != self.lastLiveTranslatedText else { return }
             self.lastLiveTranslatedText = text
             self.translationContinuation?.yield(TranslationJob(entryID: nil, text: text))
         }
+    }
+
+    func selectPrimaryProvider(_ provider: TranslationProvider) {
+        translationSettings.primaryProvider = provider
+        // If fallback was set to the newly selected primary, clear fallback or switch to Apple
+        if translationSettings.fallbackProvider.asProvider == provider {
+            translationSettings.fallbackProvider = (provider == .apple) ? .none : .apple
+        }
+        lastUsedFallback = false
+        lastFallbackReason = nil
+    }
+
+    func retranslateEntry(_ entry: TranscriptEntry) {
+        guard let idx = entries.firstIndex(where: { $0.id == entry.id }) else { return }
+        entries[idx].translation = ""
+        entries[idx].translatedBy = nil
+        translationContinuation?.yield(TranslationJob(entryID: entry.id, text: entry.chinese))
+    }
+
+    func testTranslation(using settings: TranslationSettings, sampleText: String = "你好，今天的天氣真不錯！") async -> Result<TranslationOutcome, Error> {
+        do {
+            let outcome = try await translationRouter.translate(
+                text: sampleText,
+                sourceDialect: dialect,
+                targetLanguage: targetLanguage,
+                settings: settings
+            )
+            return .success(outcome)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    var activeServiceSummary: String {
+        let primary = translationSettings.primaryProvider
+        var detail: String
+        switch primary {
+        case .apple:
+            detail = "Apple Translation"
+        case .aiAPI:
+            let model = translationSettings.aiAPI.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            detail = model.isEmpty ? "AI API" : "AI API · \(model)"
+        case .localLLM:
+            let model = translationSettings.localLLM.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            detail = model.isEmpty ? "Local LLM" : "Local LLM · \(model)"
+        }
+        if let fb = translationSettings.effectiveFallback {
+            detail += " → \(fb.shortName)"
+        }
+        return detail
     }
 
     // MARK: - Utterance & Saved Phrases
