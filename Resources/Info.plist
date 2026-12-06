@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>MandarinLive</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.mandarinlive.app</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>MandarinLive</string>
+    <key>CFBundleDisplayName</key>
+    <string>MandarinLive</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>1.0.0</string>
+    <key>CFBundleVersion</key>
+    <string>1</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>15.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <true/>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>MandarinLive uses Apple Speech Recognition to transcribe spoken Mandarin from your system audio into Chinese characters and Pinyin.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>MandarinLive captures system audio directly from your Mac (no microphone) to transcribe and translate Mandarin in real time.</string>
+</dict>
+</plist>
