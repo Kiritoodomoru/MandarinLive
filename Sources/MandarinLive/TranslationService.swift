@@ -310,15 +310,82 @@ final class TranslationRouter {
             customPrompt: customPrompt
         )
 
+        let effectiveUserText = config.instantNoThinkMode ? "\(text) /no_think" : text
+
+        // For Ollama, prefer native /api/chat so `think: false` and `keep_alive` are natively honored by Qwen3.
+        if config.preset == .ollama {
+            return try await callOllamaNativeChat(
+                baseURL: config.baseURL,
+                model: model,
+                systemPrompt: systemPrompt,
+                userText: effectiveUserText,
+                timeout: timeout,
+                disableThinking: config.instantNoThinkMode
+            )
+        }
+
         return try await callOpenAICompatibleChat(
             baseURL: config.baseURL,
             apiKey: config.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
             model: model,
             systemPrompt: systemPrompt,
-            userText: text,
+            userText: effectiveUserText,
             timeout: timeout,
-            providerLabel: "Local LLM"
+            providerLabel: "Local LLM",
+            disableThinking: false
         )
+    }
+
+    // MARK: - Ollama Native Chat (/api/chat)
+
+    private func callOllamaNativeChat(
+        baseURL: String,
+        model: String,
+        systemPrompt: String,
+        userText: String,
+        timeout: Double,
+        disableThinking: Bool
+    ) async throws -> String {
+        let host = LocalQwenManager.ollamaHostURL(from: baseURL)
+        guard let url = URL(string: "\(host)/api/chat") else {
+            throw TranslationServiceError.invalidEndpointURL("\(host)/api/chat")
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: max(3, timeout))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        var body: [String: Any] = [
+            "model": model,
+            "stream": false,
+            "keep_alive": "15m",
+            "options": [
+                "temperature": 0.2
+            ],
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userText]
+            ]
+        ]
+        if disableThinking {
+            body["think"] = false
+        }
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        try validateHTTPResponse(response, data: data)
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let message = json["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            throw TranslationServiceError.invalidResponseFormat("Ollama (\(model))")
+        }
+
+        let cleaned = cleanLLMOutput(content)
+        guard !cleaned.isEmpty else {
+            throw TranslationServiceError.emptyResponse("Ollama (\(model))")
+        }
+        return cleaned
     }
 
     // MARK: - HTTP Clients
@@ -330,7 +397,8 @@ final class TranslationRouter {
         systemPrompt: String,
         userText: String,
         timeout: Double,
-        providerLabel: String
+        providerLabel: String,
+        disableThinking: Bool = false
     ) async throws -> String {
         let cleanBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
@@ -352,7 +420,7 @@ final class TranslationRouter {
             request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         }
 
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "model": model,
             "temperature": 0.2,
             "stream": false,
@@ -361,6 +429,9 @@ final class TranslationRouter {
                 ["role": "user", "content": userText]
             ]
         ]
+        if disableThinking {
+            body["think"] = false
+        }
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -507,13 +578,16 @@ final class TranslationRouter {
         }
     }
 
-    /// Strips `<think>...</think>` reasoning blocks (common in local models like Qwen3 / DeepSeek-R1)
+    /// Strips `<think>...</think>` reasoning blocks (including unclosed `<think>` blocks)
     /// and surrounding whitespace.
     private func cleanLLMOutput(_ raw: String) -> String {
         var text = raw
         if let regex = try? NSRegularExpression(pattern: "<think>[\\s\\S]*?</think>", options: []) {
             let range = NSRange(text.startIndex..., in: text)
             text = regex.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: "")
+        }
+        if let unclosedRange = text.range(of: "<think>") {
+            text = String(text[..<unclosedRange.lowerBound])
         }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }

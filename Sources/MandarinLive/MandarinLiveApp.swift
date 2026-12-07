@@ -25,6 +25,15 @@ struct MandarinLiveApp: App {
                 }
         }
         .windowStyle(.titleBar)
-        .defaultSize(width: 900, height: 680)
+        .defaultSize(width: 960, height: 680)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    Task {
+                        await viewModel.autoUpdater.checkForUpdates(silent: false)
+                    }
+                }
+            }
+        }
     }
 }

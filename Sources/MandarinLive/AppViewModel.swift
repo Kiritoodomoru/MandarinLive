@@ -3,6 +3,7 @@ import SwiftUI
 import Speech
 import Translation
 import AppKit
+import Combine
 
 @MainActor
 final class AppViewModel: ObservableObject {
@@ -55,22 +56,38 @@ final class AppViewModel: ObservableObject {
     @Published var translationConfiguration: TranslationSession.Configuration?
     @Published var translationReady: Bool = false
 
-    // MARK: - Translation Service Settings & Status
+    // MARK: - Translation, Speech & Local Model Management
     @Published var translationSettings: TranslationSettings = TranslationSettings.load() {
         didSet {
             guard translationSettings != oldValue else { return }
             translationSettings.save()
         }
     }
+    @Published var speechSettings: SpeechRecognitionSettings = SpeechRecognitionSettings.load() {
+        didSet {
+            guard speechSettings != oldValue else { return }
+            activeSpeechEngine = speechSettings.engine
+            speechSettings.save()
+            if isListening && speechSettings.engine != oldValue.engine {
+                restartRecognitionOnly()
+            }
+        }
+    }
     @Published var lastUsedProvider: TranslationProvider?
     @Published var lastUsedFallback: Bool = false
     @Published var lastFallbackReason: String?
 
+    let qwenManager = LocalQwenManager()
+    let autoUpdater = AutoUpdater()
+
     // MARK: - Private Services
     private let audioCapture = SystemAudioCapture()
     private let speechRecognizer = MandarinSpeechRecognizer()
+    private let localAudioRecognizer = LocalAudioServerRecognizer()
     private let appleTranslationBridge = AppleTranslationBridge()
     private lazy var translationRouter = TranslationRouter(appleBridge: appleTranslationBridge)
+    private var cancellables = Set<AnyCancellable>()
+    nonisolated(unsafe) private var activeSpeechEngine: SpeechRecognitionEngine = .appleWithLocalQwen
 
     private struct TranslationJob {
         let entryID: UUID? // nil = live partial caption
@@ -93,12 +110,44 @@ final class AppViewModel: ObservableObject {
 
     init() {
         speechAuthStatus = MandarinSpeechRecognizer.authorizationStatus()
+        activeSpeechEngine = speechSettings.engine
         loadSavedPhrases()
         wireCallbacks()
         startTranslationWorker()
         rebuildTranslationConfiguration()
+
+        // Forward nested ObservableObject updates so views refresh seamlessly
+        qwenManager.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+        autoUpdater.objectWillChange
+            .sink { [weak self] _ in self?.objectWillChange.send() }
+            .store(in: &cancellables)
+
         Task {
             await refreshSourcesAndPermissions()
+            await bootstrapLocalQwen()
+        }
+        autoUpdater.scheduleLaunchCheckIfEnabled()
+    }
+
+    func bootstrapLocalQwen() async {
+        let baseURL = translationSettings.localLLM.baseURL
+        await qwenManager.refreshStatus(baseURL: baseURL)
+
+        let usesLocalQwen = translationSettings.primaryProvider == .localLLM
+            || translationSettings.effectiveFallback == .localLLM
+            || speechSettings.engine == .appleWithLocalQwen
+
+        if usesLocalQwen && !qwenManager.status.isRunning && qwenManager.autoStartOllama {
+            await qwenManager.ensureRunning(baseURL: baseURL)
+        }
+
+        // Auto-select downloaded Qwen model (e.g. qwen3:4b) if current model isn't installed
+        if !qwenManager.installedModels.isEmpty,
+           !qwenManager.isModelInstalled(translationSettings.localLLM.model),
+           let preferred = qwenManager.preferredQwenModel {
+            translationSettings.localLLM.model = preferred
         }
     }
 
@@ -106,7 +155,13 @@ final class AppViewModel: ObservableObject {
 
     private func wireCallbacks() {
         audioCapture.onAudioBuffer = { [weak self] buffer in
-            self?.speechRecognizer.appendAudioBuffer(buffer)
+            guard let self else { return }
+            switch self.activeSpeechEngine {
+            case .appleSpeech, .appleWithLocalQwen:
+                self.speechRecognizer.appendAudioBuffer(buffer)
+            case .localAudioServer:
+                self.localAudioRecognizer.appendAudioBuffer(buffer)
+            }
         }
 
         audioCapture.onAudioLevel = { [weak self] level in
@@ -168,6 +223,30 @@ final class AppViewModel: ObservableObject {
 
         speechRecognizer.onStatusChange = { [weak self] status in
             Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.speechSettings.engine == .appleWithLocalQwen {
+                    let model = self.activeQwenModelName
+                    self.statusText = "\(status) + Qwen3 (\(model))"
+                } else {
+                    self.statusText = status
+                }
+            }
+        }
+
+        localAudioRecognizer.onFinalTranscript = { [weak self] text in
+            Task { @MainActor [weak self] in
+                self?.commitFinalUtterance(text)
+            }
+        }
+
+        localAudioRecognizer.onError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                self?.errorMessage = message
+            }
+        }
+
+        localAudioRecognizer.onStatusChange = { [weak self] status in
+            Task { @MainActor [weak self] in
                 self?.statusText = status
             }
         }
@@ -220,7 +299,7 @@ final class AppViewModel: ObservableObject {
     func startListening() async {
         errorMessage = nil
 
-        if speechAuthStatus != .authorized {
+        if speechSettings.engine != .localAudioServer && speechAuthStatus != .authorized {
             await requestSpeechPermission()
             guard speechAuthStatus == .authorized else {
                 errorMessage = "Speech Recognition permission is required to transcribe Mandarin audio."
@@ -228,11 +307,20 @@ final class AppViewModel: ObservableObject {
             }
         }
 
+        // Ensure local Ollama is running in background if Qwen3 is used for ASR or Translation
+        let needsLocalQwen = speechSettings.engine == .appleWithLocalQwen
+            || translationSettings.primaryProvider == .localLLM
+            || translationSettings.effectiveFallback == .localLLM
+        if needsLocalQwen && !qwenManager.status.isRunning && qwenManager.autoStartOllama {
+            let baseURL = translationSettings.localLLM.baseURL
+            Task { await qwenManager.ensureRunning(baseURL: baseURL) }
+        }
+
         statusText = "Starting system audio capture…"
         do {
             try await audioCapture.start(source: selectedSource)
             hasScreenRecordingPermission = true
-            speechRecognizer.start(dialect: dialect, preferOnDevice: preferOnDeviceSpeech)
+            startActiveRecognizer()
             isListening = true
         } catch {
             isListening = false
@@ -245,9 +333,25 @@ final class AppViewModel: ObservableObject {
     func stopListening() async {
         isListening = false
         speechRecognizer.stop()
+        localAudioRecognizer.stop()
         await audioCapture.stop()
         audioLevel = 0
         statusText = "Paused"
+    }
+
+    private func startActiveRecognizer() {
+        speechRecognizer.stop()
+        localAudioRecognizer.stop()
+        switch speechSettings.engine {
+        case .appleSpeech, .appleWithLocalQwen:
+            speechRecognizer.start(dialect: dialect, preferOnDevice: speechSettings.preferOnDeviceAppleSpeech)
+        case .localAudioServer:
+            localAudioRecognizer.start(
+                dialect: dialect,
+                endpointURL: speechSettings.localAudioServerURL,
+                model: speechSettings.localAudioModel
+            )
+        }
     }
 
     func selectSource(_ source: AudioSourceApp) {
@@ -261,8 +365,22 @@ final class AppViewModel: ObservableObject {
     }
 
     private func restartRecognitionOnly() {
-        speechRecognizer.stop()
-        speechRecognizer.start(dialect: dialect, preferOnDevice: preferOnDeviceSpeech)
+        startActiveRecognizer()
+    }
+
+    func selectSpeechEngine(_ engine: SpeechRecognitionEngine) {
+        speechSettings.engine = engine
+    }
+
+    func selectLocalModel(_ modelName: String) {
+        translationSettings.localLLM.model = modelName
+    }
+
+    var activeQwenModelName: String {
+        let override = speechSettings.qwenModelOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !override.isEmpty { return override }
+        let localModel = translationSettings.localLLM.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        return localModel.isEmpty ? "qwen3:4b" : localModel
     }
 
     // MARK: - Translation Loop & Service Routing
@@ -422,11 +540,20 @@ final class AppViewModel: ObservableObject {
     private func commitFinalUtterance(_ text: String) {
         let tokens = PinyinConverter.tokenize(text, dialect: dialect)
         let pinyinFull = PinyinConverter.fullPinyin(for: text)
+        let initialRecognizerBadge: String? = {
+            switch speechSettings.engine {
+            case .appleSpeech: return nil
+            case .appleWithLocalQwen: return "Qwen3 Refining…"
+            case .localAudioServer: return "Local ASR"
+            }
+        }()
+
         let entry = TranscriptEntry(
             chinese: text,
             pinyinFull: pinyinFull,
             tokens: tokens,
-            translation: ""
+            translation: "",
+            recognizedBy: initialRecognizerBadge
         )
         entries.insert(entry, at: 0)
         // Keep history manageable (preserve saved entries)
@@ -435,7 +562,51 @@ final class AppViewModel: ObservableObject {
                 entries.remove(at: lastUnsaved)
             }
         }
-        translationContinuation?.yield(TranslationJob(entryID: entry.id, text: text))
+
+        if speechSettings.engine == .appleWithLocalQwen {
+            let entryID = entry.id
+            let currentDialect = dialect
+            let localConfig = translationSettings.localLLM
+            let modelOverride = speechSettings.qwenModelOverride
+            let timeout = translationSettings.requestTimeoutSeconds
+
+            Task { [weak self] in
+                guard let self else { return }
+                var finalChinese = text
+                var refinedByQwen = false
+
+                do {
+                    if !self.qwenManager.status.isRunning && self.qwenManager.autoStartOllama {
+                        await self.qwenManager.ensureRunning(baseURL: localConfig.baseURL)
+                    }
+                    let refined = try await QwenTranscriptRefiner.refine(
+                        rawTranscript: text,
+                        dialect: currentDialect,
+                        localLLMConfig: localConfig,
+                        modelOverride: modelOverride,
+                        timeout: min(10.0, timeout)
+                    )
+                    if !refined.isEmpty {
+                        finalChinese = refined
+                        refinedByQwen = true
+                    }
+                } catch {
+                    // Gracefully keep raw Apple Speech text on error
+                }
+
+                if let idx = self.entries.firstIndex(where: { $0.id == entryID }) {
+                    if finalChinese != self.entries[idx].chinese {
+                        self.entries[idx].chinese = finalChinese
+                        self.entries[idx].tokens = PinyinConverter.tokenize(finalChinese, dialect: currentDialect)
+                        self.entries[idx].pinyinFull = PinyinConverter.fullPinyin(for: finalChinese)
+                    }
+                    self.entries[idx].recognizedBy = refinedByQwen ? "Qwen3 ASR" : "Apple Speech"
+                }
+                self.translationContinuation?.yield(TranslationJob(entryID: entryID, text: finalChinese))
+            }
+        } else {
+            translationContinuation?.yield(TranslationJob(entryID: entry.id, text: text))
+        }
     }
 
     func toggleSave(entry: TranscriptEntry) {

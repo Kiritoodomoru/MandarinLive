@@ -131,7 +131,7 @@ enum LocalLLMPreset: String, CaseIterable, Identifiable, Codable {
 
     var defaultModel: String {
         switch self {
-        case .ollama: return "qwen2.5:7b"
+        case .ollama: return "qwen3:4b"
         case .lmStudio: return "local-model"
         case .customOpenAI: return "local-model"
         }
@@ -152,11 +152,39 @@ struct LocalLLMConfig: Codable, Equatable {
     var baseURL: String = LocalLLMPreset.ollama.defaultBaseURL
     var model: String = LocalLLMPreset.ollama.defaultModel
     var apiKey: String = ""
+    var instantNoThinkMode: Bool = true
+
+    enum CodingKeys: String, CodingKey {
+        case preset, baseURL, model, apiKey, instantNoThinkMode
+    }
+
+    init(
+        preset: LocalLLMPreset = .ollama,
+        baseURL: String = LocalLLMPreset.ollama.defaultBaseURL,
+        model: String = LocalLLMPreset.ollama.defaultModel,
+        apiKey: String = "",
+        instantNoThinkMode: Bool = true
+    ) {
+        self.preset = preset
+        self.baseURL = baseURL
+        self.model = model
+        self.apiKey = apiKey
+        self.instantNoThinkMode = instantNoThinkMode
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        preset = try container.decodeIfPresent(LocalLLMPreset.self, forKey: .preset) ?? .ollama
+        baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? preset.defaultBaseURL
+        model = try container.decodeIfPresent(String.self, forKey: .model) ?? preset.defaultModel
+        apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        instantNoThinkMode = try container.decodeIfPresent(Bool.self, forKey: .instantNoThinkMode) ?? true
+    }
 }
 
 struct TranslationSettings: Codable, Equatable {
-    var primaryProvider: TranslationProvider = .apple
-    var fallbackProvider: FallbackProvider = .none
+    var primaryProvider: TranslationProvider = .localLLM
+    var fallbackProvider: FallbackProvider = .apple
     var aiAPI: AIAPIConfig = AIAPIConfig()
     var localLLM: LocalLLMConfig = LocalLLMConfig()
     var translateLivePartialsForLLM: Bool = false

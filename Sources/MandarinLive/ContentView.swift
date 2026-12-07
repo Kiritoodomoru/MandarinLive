@@ -28,6 +28,17 @@ struct ContentView: View {
             topControlBar
             Divider()
 
+            if case .available(let release) = viewModel.autoUpdater.state {
+                updateAvailableBanner(release)
+                Divider()
+            } else if case .downloading(let msg) = viewModel.autoUpdater.state {
+                updateProgressBanner(msg)
+                Divider()
+            } else if case .installing(let msg) = viewModel.autoUpdater.state {
+                updateProgressBanner(msg)
+                Divider()
+            }
+
             if needsPermissionBanner {
                 permissionBanner
                 Divider()
@@ -139,6 +150,19 @@ struct ContentView: View {
 
                 Divider().frame(height: 16)
 
+                // Speech Recognition Engine Selector
+                Picker("Speech", selection: Binding(
+                    get: { viewModel.speechSettings.engine },
+                    set: { viewModel.selectSpeechEngine($0) }
+                )) {
+                    ForEach(SpeechRecognitionEngine.allCases) { engine in
+                        Text(engine.shortName).tag(engine)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 112)
+                .help("Sound & speech recognition engine (\(viewModel.speechSettings.engine.displayName))")
+
                 // Translation Service Selector + Settings button
                 HStack(spacing: 4) {
                     Picker("Service", selection: Binding(
@@ -159,7 +183,7 @@ struct ContentView: View {
                         Image(systemName: "gearshape")
                     }
                     .buttonStyle(.borderless)
-                    .help("Configure AI API, Local LLM, and Fallback translation services")
+                    .help("Manage local Qwen3 model, speech recognition, translation services, and updates")
                 }
 
                 Divider().frame(height: 16)
@@ -195,10 +219,51 @@ struct ContentView: View {
         .background(.bar)
     }
 
-    // MARK: - Permissions & Error Banners
+    // MARK: - Permissions, Update & Error Banners
 
     private var needsPermissionBanner: Bool {
-        !viewModel.hasScreenRecordingPermission || viewModel.speechAuthStatus != .authorized
+        let needsSpeech = viewModel.speechSettings.engine != .localAudioServer && viewModel.speechAuthStatus != .authorized
+        return !viewModel.hasScreenRecordingPermission || needsSpeech
+    }
+
+    private func updateAvailableBanner(_ release: UpdateReleaseInfo) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(Color.accentColor)
+            Text("MandarinLive **v\(release.version)** is available (you have v\(viewModel.autoUpdater.currentVersion)).")
+                .font(.caption)
+            Spacer()
+            Button("Update & Relaunch") {
+                Task { await viewModel.autoUpdater.installUpdate(release) }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            Button {
+                viewModel.autoUpdater.state = .idle
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.09))
+    }
+
+    private func updateProgressBanner(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            ProgressView()
+                .controlSize(.small)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Spacer()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.accentColor.opacity(0.06))
     }
 
     private var permissionBanner: some View {
@@ -280,6 +345,33 @@ struct ContentView: View {
                 }
 
                 Spacer()
+
+                // Local Qwen / Ollama status pill
+                Button {
+                    showTranslationSettings = true
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(viewModel.qwenManager.status.color)
+                            .frame(width: 6, height: 6)
+                        Text(viewModel.qwenManager.status.isRunning
+                             ? "Qwen · \(viewModel.translationSettings.localLLM.model)"
+                             : viewModel.qwenManager.status.label)
+                            .font(.caption2.weight(.medium))
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(
+                        Capsule()
+                            .fill(viewModel.qwenManager.status.isRunning
+                                  ? Color.green.opacity(0.12)
+                                  : Color.secondary.opacity(0.12))
+                    )
+                    .foregroundStyle(viewModel.qwenManager.status.isRunning ? .green : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Local Ollama status: \(viewModel.qwenManager.status.label). Click to manage local Qwen models.")
 
                 // Active translation service / fallback status pill
                 Button {
@@ -546,6 +638,18 @@ struct TranscriptRowCard: View {
                     Text(entry.translation.isEmpty ? "Translating…" : entry.translation)
                         .font(.callout)
                         .foregroundStyle(entry.translation.isEmpty ? .tertiary : .secondary)
+
+                    if let recognizedBy = entry.recognizedBy, !recognizedBy.isEmpty {
+                        Text(recognizedBy)
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(
+                                Capsule()
+                                    .fill(Color.accentColor.opacity(0.12))
+                            )
+                            .foregroundStyle(Color.accentColor)
+                    }
 
                     if let translatedBy = entry.translatedBy, !translatedBy.isEmpty {
                         Text(translatedBy)

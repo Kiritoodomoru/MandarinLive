@@ -2,9 +2,12 @@ import SwiftUI
 
 struct TranslationSettingsView: View {
     @ObservedObject var viewModel: AppViewModel
+    @ObservedObject var qwenManager: LocalQwenManager
+    @ObservedObject var autoUpdater: AutoUpdater
     @Environment(\.dismiss) private var dismiss
 
     @State private var draft: TranslationSettings
+    @State private var speechDraft: SpeechRecognitionSettings
     @State private var revealAIKey: Bool = false
     @State private var revealLocalKey: Bool = false
 
@@ -21,7 +24,10 @@ struct TranslationSettingsView: View {
 
     init(viewModel: AppViewModel) {
         self.viewModel = viewModel
+        self.qwenManager = viewModel.qwenManager
+        self.autoUpdater = viewModel.autoUpdater
         _draft = State(initialValue: viewModel.translationSettings)
+        _speechDraft = State(initialValue: viewModel.speechSettings)
     }
 
     var body: some View {
@@ -29,9 +35,9 @@ struct TranslationSettingsView: View {
             // Header
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Translation Services")
+                    Text("AI Models, Speech & Updates")
                         .font(.title3.weight(.semibold))
-                    Text("Choose Apple Translation, a cloud AI API, or a Local LLM — with automatic fallback.")
+                    Text("Manage your local Qwen3 model, sound recognition engine, translation services, and app updates.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -54,13 +60,21 @@ struct TranslationSettingsView: View {
             // Settings Form
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    localQwenManagerSection
+                    speechRecognitionSection
                     routingSection
-                    aiAPISection
                     localLLMSection
+                    aiAPISection
                     promptAndBehaviorSection
                     testSection
+                    autoUpdateSection
                 }
                 .padding(20)
+            }
+            .onAppear {
+                Task {
+                    await qwenManager.refreshStatus(baseURL: draft.localLLM.baseURL)
+                }
             }
 
             Divider()
@@ -69,6 +83,7 @@ struct TranslationSettingsView: View {
             HStack {
                 Button("Reset Defaults") {
                     draft = TranslationSettings()
+                    speechDraft = SpeechRecognitionSettings()
                     testStatusMessage = nil
                     testResultText = nil
                 }
@@ -83,6 +98,7 @@ struct TranslationSettingsView: View {
 
                 Button("Save Settings") {
                     viewModel.translationSettings = draft
+                    viewModel.speechSettings = speechDraft
                     viewModel.lastUsedFallback = false
                     viewModel.lastFallbackReason = nil
                     dismiss()
@@ -94,7 +110,306 @@ struct TranslationSettingsView: View {
             .padding(.vertical, 12)
             .background(.bar)
         }
-        .frame(width: 600, height: 640)
+        .frame(width: 640, height: 680)
+    }
+
+    // MARK: - Section 0A: Local Qwen Model Manager (Ollama)
+
+    private var localQwenManagerSection: some View {
+        settingsCard(
+            title: "Local Qwen Model Manager (Ollama)",
+            icon: "cpu",
+            badge: qwenManager.status.isRunning ? "Running" : nil
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 10) {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(qwenManager.status.color)
+                            .frame(width: 9, height: 9)
+                        Text(qwenManager.status.label)
+                            .font(.callout.weight(.medium))
+                    }
+
+                    Spacer()
+
+                    if !qwenManager.status.isRunning && qwenManager.ollamaBinaryPath != nil {
+                        Button {
+                            Task { await qwenManager.startOllamaServer(baseURL: draft.localLLM.baseURL) }
+                        } label: {
+                            Label("Start Ollama", systemImage: "play.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(qwenManager.isBusy)
+                    }
+
+                    Button {
+                        Task { await qwenManager.refreshStatus(baseURL: draft.localLLM.baseURL) }
+                    } label: {
+                        Label("Refresh", systemImage: "arrow.clockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(qwenManager.isBusy)
+                }
+
+                Toggle("Automatically start local Ollama server when needed", isOn: $qwenManager.autoStartOllama)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+
+                if let msg = qwenManager.statusMessage {
+                    Text(msg)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                if qwenManager.installedModels.isEmpty {
+                    HStack(spacing: 8) {
+                        Image(systemName: "tray")
+                            .foregroundStyle(.secondary)
+                        Text("No local Ollama models detected yet. Run `ollama pull qwen3:4b` or click Refresh.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Downloaded Local Models")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+
+                        ForEach(qwenManager.installedModels) { model in
+                            let isSelected = draft.localLLM.model == model.name
+                            let isLoaded = qwenManager.isModelLoaded(model.name)
+
+                            HStack(spacing: 10) {
+                                Image(systemName: model.isQwen ? "sparkles" : "cube")
+                                    .foregroundStyle(model.isQwen ? Color.accentColor : .secondary)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(model.name)
+                                            .font(.callout.weight(.medium))
+                                        if isSelected {
+                                            Text("Selected")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.accentColor.opacity(0.18)))
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                        if isLoaded {
+                                            Text("Loaded in RAM")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 1)
+                                                .background(Capsule().fill(Color.green.opacity(0.16)))
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    if model.sizeBytes > 0 {
+                                        Text(model.summaryBadge)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+
+                                Spacer()
+
+                                if !isSelected {
+                                    Button("Use") {
+                                        draft.localLLM.preset = .ollama
+                                        draft.localLLM.model = model.name
+                                        draft.primaryProvider = .localLLM
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                }
+
+                                if isLoaded {
+                                    Button("Unload") {
+                                        Task { await qwenManager.unloadModel(model.name, baseURL: draft.localLLM.baseURL) }
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .controlSize(.small)
+                                    .disabled(qwenManager.isBusy)
+                                } else {
+                                    Button("Warm Up") {
+                                        Task { await qwenManager.warmUpModel(model.name, baseURL: draft.localLLM.baseURL) }
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .disabled(qwenManager.isBusy)
+                                }
+                            }
+                            .padding(8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.06) : Color.primary.opacity(0.03))
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Section 0B: Sound / Speech Recognition Engine
+
+    private var speechRecognitionSection: some View {
+        settingsCard(
+            title: "Sound & Speech Recognition Engine",
+            icon: "waveform.and.mic",
+            badge: speechDraft.engine.shortName
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text("Recognition Engine")
+                        .font(.caption.weight(.medium))
+                        .frame(width: 120, alignment: .leading)
+                    Picker("Recognition Engine", selection: $speechDraft.engine) {
+                        ForEach(SpeechRecognitionEngine.allCases) { engine in
+                            Label(engine.displayName, systemImage: engine.systemImage)
+                                .tag(engine)
+                        }
+                    }
+                    .labelsHidden()
+                }
+
+                Text(speechDraft.engine.descriptionText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                if speechDraft.engine == .appleSpeech || speechDraft.engine == .appleWithLocalQwen {
+                    Toggle("Prefer on-device Apple Speech recognition", isOn: $speechDraft.preferOnDeviceAppleSpeech)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                }
+
+                if speechDraft.engine == .appleWithLocalQwen {
+                    HStack {
+                        Text("Qwen3 ASR Model")
+                            .font(.caption.weight(.medium))
+                            .frame(width: 120, alignment: .leading)
+                        TextField("Blank = use Local LLM (\(draft.localLLM.model))", text: $speechDraft.qwenModelOverride)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+
+                if speechDraft.engine == .localAudioServer {
+                    HStack {
+                        Text("Audio Endpoint")
+                            .font(.caption.weight(.medium))
+                            .frame(width: 120, alignment: .leading)
+                        TextField("http://127.0.0.1:8080/v1/audio/transcriptions", text: $speechDraft.localAudioServerURL)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                    HStack {
+                        Text("Audio Model")
+                            .font(.caption.weight(.medium))
+                            .frame(width: 120, alignment: .leading)
+                        TextField("whisper-1", text: $speechDraft.localAudioModel)
+                            .textFieldStyle(.roundedBorder)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Section 6: Auto-Update
+
+    private var autoUpdateSection: some View {
+        settingsCard(
+            title: "App Updates (GitHub)",
+            icon: "arrow.down.circle",
+            badge: "v\(autoUpdater.currentVersion)"
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Installed Version: **v\(autoUpdater.currentVersion)** (Build \(autoUpdater.currentBuild))")
+                            .font(.caption)
+                        Text("Repository: github.com/\(AutoUpdater.repoOwner)/\(AutoUpdater.repoName)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button {
+                        Task { await autoUpdater.checkForUpdates(silent: false) }
+                    } label: {
+                        if case .checking = autoUpdater.state {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("Check for Updates", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(autoUpdater.state == .checking)
+                }
+
+                Toggle("Automatically check for updates on launch", isOn: $autoUpdater.autoCheckEnabled)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+
+                switch autoUpdater.state {
+                case .idle:
+                    EmptyView()
+                case .checking:
+                    Text("Checking GitHub for updates…")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                case .upToDate(let date):
+                    HStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                            .font(.caption)
+                        Text("You're up to date (checked \(date.formatted(date: .omitted, time: .shortened))).")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                case .available(let release):
+                    HStack(spacing: 10) {
+                        Image(systemName: "sparkles")
+                            .foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Update available: **v\(release.version)**")
+                                .font(.caption.weight(.semibold))
+                            if !release.notes.isEmpty {
+                                Text(release.notes)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(3)
+                            }
+                        }
+                        Spacer()
+                        Button("Install & Relaunch") {
+                            Task { await autoUpdater.installUpdate(release) }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.accentColor.opacity(0.08))
+                    )
+                case .downloading(let msg), .installing(let msg):
+                    HStack(spacing: 8) {
+                        ProgressView().controlSize(.small)
+                        Text(msg)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                case .error(let err):
+                    Text(err)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
+            }
+        }
     }
 
     // MARK: - Section 1: Routing & Fallback
@@ -281,7 +596,7 @@ struct TranslationSettingsView: View {
                     Text("Model")
                         .font(.caption.weight(.medium))
                         .frame(width: 110, alignment: .leading)
-                    TextField("qwen2.5:7b", text: $draft.localLLM.model)
+                    TextField("qwen3:4b", text: $draft.localLLM.model)
                         .textFieldStyle(.roundedBorder)
 
                     if !discoveredLocalModels.isEmpty {
@@ -341,6 +656,12 @@ struct TranslationSettingsView: View {
                     }
                     .buttonStyle(.borderless)
                 }
+
+                Toggle("Instant /no_think mode (Qwen3)", isOn: $draft.localLLM.instantNoThinkMode)
+                    .toggleStyle(.checkbox)
+                Text("Appends /no_think (and think: false for Ollama) to skip reasoning tokens for lower-latency subtitle translation.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
             }
         }
     }

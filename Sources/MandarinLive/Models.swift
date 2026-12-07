@@ -122,11 +122,12 @@ struct AnnotatedToken: Identifiable, Hashable, Codable {
 struct TranscriptEntry: Identifiable, Codable, Hashable {
     let id: UUID
     let timestamp: Date
-    let chinese: String
-    let pinyinFull: String
-    let tokens: [AnnotatedToken]
+    var chinese: String
+    var pinyinFull: String
+    var tokens: [AnnotatedToken]
     var translation: String
     var translatedBy: String?
+    var recognizedBy: String?
     var isSaved: Bool
 
     init(
@@ -137,6 +138,7 @@ struct TranscriptEntry: Identifiable, Codable, Hashable {
         tokens: [AnnotatedToken],
         translation: String = "",
         translatedBy: String? = nil,
+        recognizedBy: String? = nil,
         isSaved: Bool = false
     ) {
         self.id = id
@@ -146,6 +148,7 @@ struct TranscriptEntry: Identifiable, Codable, Hashable {
         self.tokens = tokens
         self.translation = translation
         self.translatedBy = translatedBy
+        self.recognizedBy = recognizedBy
         self.isSaved = isSaved
     }
 }
