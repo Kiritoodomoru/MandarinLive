@@ -3,6 +3,7 @@ import Foundation
 // MARK: - Translation Service Providers
 
 enum TranslationProvider: String, CaseIterable, Identifiable, Codable {
+    case off = "off"
     case apple = "apple"
     case aiAPI = "ai_api"
     case localLLM = "local_llm"
@@ -11,22 +12,25 @@ enum TranslationProvider: String, CaseIterable, Identifiable, Codable {
 
     var displayName: String {
         switch self {
+        case .off: return "Off (Recognition Only)"
         case .apple: return "Apple Translation"
         case .aiAPI: return "AI API"
-        case .localLLM: return "Local LLM"
+        case .localLLM: return "Local LLM (Qwen3)"
         }
     }
 
     var shortName: String {
         switch self {
+        case .off: return "No Translate"
         case .apple: return "Apple"
         case .aiAPI: return "AI API"
-        case .localLLM: return "Local LLM"
+        case .localLLM: return "Qwen3 LLM"
         }
     }
 
     var systemImage: String {
         switch self {
+        case .off: return "nosign"
         case .apple: return "apple.logo"
         case .aiAPI: return "cloud"
         case .localLLM: return "desktopcomputer"
@@ -183,17 +187,19 @@ struct LocalLLMConfig: Codable, Equatable {
 }
 
 struct TranslationSettings: Codable, Equatable {
-    var primaryProvider: TranslationProvider = .localLLM
-    var fallbackProvider: FallbackProvider = .apple
+    var primaryProvider: TranslationProvider = .apple
+    var fallbackProvider: FallbackProvider = .none
     var aiAPI: AIAPIConfig = AIAPIConfig()
     var localLLM: LocalLLMConfig = LocalLLMConfig()
     var translateLivePartialsForLLM: Bool = false
     var requestTimeoutSeconds: Double = 15.0
     var customSystemPrompt: String = ""
 
-    /// Effective fallback provider (nil if none or identical to primary).
+    /// Effective fallback provider (nil if primary is off, fallback is none, or identical to primary).
     var effectiveFallback: TranslationProvider? {
-        guard let fallback = fallbackProvider.asProvider, fallback != primaryProvider else {
+        guard primaryProvider != .off,
+              let fallback = fallbackProvider.asProvider,
+              fallback != primaryProvider else {
             return nil
         }
         return fallback

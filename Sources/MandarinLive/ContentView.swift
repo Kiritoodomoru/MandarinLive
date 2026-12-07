@@ -150,6 +150,28 @@ struct ContentView: View {
 
                 Divider().frame(height: 16)
 
+                // Quick Mode Preset Menu
+                Menu {
+                    Button("Apple Live (Fast · Ollama Asleep)") {
+                        viewModel.applyQuickPreset(.appleFastLive)
+                    }
+                    Button("Recognition Only · No Translation (Ollama Asleep)") {
+                        viewModel.applyQuickPreset(.recognitionOnly)
+                    }
+                    Divider()
+                    Button("Qwen3 Recognition Only (No Translation)") {
+                        viewModel.applyQuickPreset(.qwenRecognitionOnly)
+                    }
+                    Button("Qwen3 Recognition + Translation (Single-Pass)") {
+                        viewModel.applyQuickPreset(.qwenRecognitionAndTranslation)
+                    }
+                } label: {
+                    Label("Mode", systemImage: "wand.and.stars")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .help("Quickly switch between fast Apple live mode, recognition-only, or local Qwen3 modes")
+
                 // Speech Recognition Engine Selector
                 Picker("Speech", selection: Binding(
                     get: { viewModel.speechSettings.engine },
@@ -174,7 +196,7 @@ struct ContentView: View {
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 96)
+                    .frame(width: 106)
                     .help("Primary translation service (\(viewModel.activeServiceSummary))")
 
                     Button {
@@ -352,26 +374,32 @@ struct ContentView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Circle()
-                            .fill(viewModel.qwenManager.status.color)
+                            .fill(viewModel.isOllamaNeeded ? viewModel.qwenManager.status.color : Color.secondary.opacity(0.5))
                             .frame(width: 6, height: 6)
-                        Text(viewModel.qwenManager.status.isRunning
-                             ? "Qwen · \(viewModel.translationSettings.localLLM.model)"
-                             : viewModel.qwenManager.status.label)
-                            .font(.caption2.weight(.medium))
-                            .lineLimit(1)
+                        Text(
+                            !viewModel.isOllamaNeeded
+                                ? "Ollama Asleep"
+                                : (viewModel.qwenManager.status.isRunning
+                                   ? "Qwen · \(viewModel.translationSettings.localLLM.model)"
+                                   : viewModel.qwenManager.status.label)
+                        )
+                        .font(.caption2.weight(.medium))
+                        .lineLimit(1)
                     }
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
                     .background(
                         Capsule()
-                            .fill(viewModel.qwenManager.status.isRunning
+                            .fill(viewModel.isOllamaNeeded && viewModel.qwenManager.status.isRunning
                                   ? Color.green.opacity(0.12)
                                   : Color.secondary.opacity(0.12))
                     )
-                    .foregroundStyle(viewModel.qwenManager.status.isRunning ? .green : .secondary)
+                    .foregroundStyle(viewModel.isOllamaNeeded && viewModel.qwenManager.status.isRunning ? .green : .secondary)
                 }
                 .buttonStyle(.plain)
-                .help("Local Ollama status: \(viewModel.qwenManager.status.label). Click to manage local Qwen models.")
+                .help(viewModel.isOllamaNeeded
+                      ? "Local Ollama status: \(viewModel.qwenManager.status.label). Click to manage local Qwen models."
+                      : "Ollama is kept asleep while not selected. Select a Qwen3 mode to wake it automatically.")
 
                 // Active translation service / fallback status pill
                 Button {
@@ -429,7 +457,7 @@ struct ContentView: View {
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        if viewModel.showTranslation {
+                        if viewModel.showTranslation && viewModel.translationSettings.primaryProvider != .off {
                             Text(viewModel.liveTranslation.isEmpty ? "Translating…" : viewModel.liveTranslation)
                                 .font(.system(size: max(15, viewModel.subtitleFontSize * 0.62), weight: .regular))
                                 .foregroundStyle(viewModel.liveTranslation.isEmpty ? .tertiary : .secondary)
@@ -444,7 +472,7 @@ struct ContentView: View {
                         )
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        if viewModel.showTranslation {
+                        if viewModel.showTranslation && (!latest.translation.isEmpty || viewModel.translationSettings.primaryProvider != .off) {
                             Text(latest.translation.isEmpty ? "Translating…" : latest.translation)
                                 .font(.system(size: max(15, viewModel.subtitleFontSize * 0.62), weight: .regular))
                                 .foregroundStyle(.secondary)
@@ -556,7 +584,7 @@ struct ContentView: View {
                                 entry: entry,
                                 showPinyin: viewModel.showPinyin,
                                 colorCodeTones: viewModel.colorCodeTones,
-                                showTranslation: viewModel.showTranslation,
+                                showTranslation: viewModel.showTranslation && (viewModel.translationSettings.primaryProvider != .off || !entry.translation.isEmpty),
                                 onToggleSave: { viewModel.toggleSave(entry: entry) },
                                 onRetranslate: { viewModel.retranslateEntry(entry) },
                                 onCopy: { viewModel.copyEntryToClipboard(entry) },

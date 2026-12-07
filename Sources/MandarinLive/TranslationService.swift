@@ -191,6 +191,9 @@ final class TranslationRouter {
         settings: TranslationSettings
     ) async throws -> String {
         switch provider {
+        case .off:
+            return ""
+
         case .apple:
             return try await appleBridge.translate(text)
 

@@ -86,7 +86,14 @@ final class LocalQwenManager: ObservableObject {
         }
     }
 
+    @Published var autoShutdownOllama: Bool {
+        didSet {
+            UserDefaults.standard.set(autoShutdownOllama, forKey: Self.autoShutdownKey)
+        }
+    }
+
     private static let autoStartKey = "MandarinLive.autoStartOllama"
+    private static let autoShutdownKey = "MandarinLive.autoShutdownOllama"
     private var managedProcess: Process?
 
     init() {
@@ -94,6 +101,11 @@ final class LocalQwenManager: ObservableObject {
             self.autoStartOllama = true
         } else {
             self.autoStartOllama = UserDefaults.standard.bool(forKey: Self.autoStartKey)
+        }
+        if UserDefaults.standard.object(forKey: Self.autoShutdownKey) == nil {
+            self.autoShutdownOllama = true
+        } else {
+            self.autoShutdownOllama = UserDefaults.standard.bool(forKey: Self.autoShutdownKey)
         }
         self.ollamaBinaryPath = Self.findOllamaBinary()
     }
@@ -238,7 +250,7 @@ final class LocalQwenManager: ObservableObject {
             process.executableURL = URL(fileURLWithPath: binary)
             process.arguments = ["serve"]
             var env = ProcessInfo.processInfo.environment
-            env["OLLAMA_KEEP_ALIVE"] = "15m"
+            env["OLLAMA_KEEP_ALIVE"] = "5m"
             process.environment = env
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
@@ -275,6 +287,64 @@ final class LocalQwenManager: ObservableObject {
             loadedModelNames = []
             statusMessage = "Stopped MandarinLive-managed Ollama server."
         }
+    }
+
+    /// Gracefully unloads active models and shuts down Ollama so it doesn't stay awake when unused.
+    func shutdownOllama(baseURL: String = "http://127.0.0.1:11434") async {
+        isBusy = true
+        defer { isBusy = false }
+
+        // 1. Unload any models currently loaded in memory
+        if status.isRunning {
+            let loaded = Array(loadedModelNames)
+            for modelName in loaded {
+                await unloadModel(modelName, baseURL: baseURL)
+            }
+        }
+
+        // 2. Terminate managed process if we spawned it
+        if let proc = managedProcess, proc.isRunning {
+            proc.terminate()
+            managedProcess = nil
+        }
+
+        // 3. Shut down any running `ollama` daemon process cleanly
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            DispatchQueue.global(qos: .userInitiated).async {
+                Self.terminateOllamaProcessesSync()
+                continuation.resume()
+            }
+        }
+
+        loadedModelNames = []
+        status = ollamaBinaryPath == nil ? .notInstalled : .stopped
+        statusMessage = "Ollama shut down to save memory."
+    }
+
+    /// Synchronous shutdown used during `NSApplication.willTerminateNotification` so Ollama always exits when MandarinLive closes.
+    func shutdownOllamaOnAppQuit() {
+        guard autoShutdownOllama else {
+            if let proc = managedProcess, proc.isRunning {
+                proc.terminate()
+                managedProcess = nil
+            }
+            return
+        }
+        if let proc = managedProcess, proc.isRunning {
+            proc.terminate()
+            managedProcess = nil
+        }
+        Self.terminateOllamaProcessesSync()
+    }
+
+    nonisolated private static func terminateOllamaProcessesSync() {
+        let pkill = Process()
+        pkill.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
+        pkill.arguments = ["-TERM", "-x", "ollama"]
+        pkill.standardOutput = FileHandle.nullDevice
+        pkill.standardError = FileHandle.nullDevice
+        try? pkill.run()
+        pkill.waitUntilExit()
     }
 
     // MARK: - Warm Up (Preload) & Unload Model

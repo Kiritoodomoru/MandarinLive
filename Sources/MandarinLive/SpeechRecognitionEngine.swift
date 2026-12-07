@@ -56,7 +56,7 @@ enum SpeechRecognitionEngine: String, CaseIterable, Identifiable, Codable {
 }
 
 struct SpeechRecognitionSettings: Codable, Equatable {
-    var engine: SpeechRecognitionEngine = .appleWithLocalQwen
+    var engine: SpeechRecognitionEngine = .appleSpeech
     var preferOnDeviceAppleSpeech: Bool = true
     /// If empty, automatically uses the active Local LLM model (e.g. `qwen3:4b`).
     var qwenModelOverride: String = ""
@@ -163,6 +163,88 @@ enum QwenTranscriptRefiner {
             return trimmed
         }
         return cleaned
+    }
+
+    /// Single-pass Ollama call that refines Mandarin ASR text AND translates it in one inference,
+    /// cutting latency in half when Qwen3 is selected for both sound recognition and translation.
+    static func refineAndTranslate(
+        rawTranscript: String,
+        dialect: MandarinDialect,
+        targetLanguage: TargetLanguage,
+        localLLMConfig: LocalLLMConfig,
+        modelOverride: String = "",
+        timeout: Double = 15.0
+    ) async throws -> (refinedChinese: String, translation: String) {
+        let trimmed = rawTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (trimmed, "") }
+
+        let chosenModel = modelOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? localLLMConfig.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            : modelOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !chosenModel.isEmpty else { return (trimmed, "") }
+
+        let scriptRule: String
+        switch dialect {
+        case .traditional:
+            scriptRule = "Traditional Chinese (Taiwan standard, 繁體中文)"
+        case .simplified:
+            scriptRule = "Simplified Chinese (简体中文)"
+        }
+
+        let systemPrompt = """
+        You are a fast Mandarin ASR corrector and subtitle translator.
+        Given raw Mandarin speech recognition text:
+        1. Fix obvious homophone mistakes, add natural punctuation, and use \(scriptRule).
+        2. Translate the corrected sentence into natural, concise \(targetLanguage.displayName).
+        Return ONLY valid JSON with two string keys: {"chinese":"...","translation":"..."} and nothing else.
+        """
+
+        let host = LocalQwenManager.ollamaHostURL(from: localLLMConfig.baseURL)
+        guard let url = URL(string: "\(host)/api/chat") else {
+            return (trimmed, "")
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: max(5, timeout))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let userContent = localLLMConfig.instantNoThinkMode ? "\(trimmed) /no_think" : trimmed
+        var body: [String: Any] = [
+            "model": chosenModel,
+            "stream": false,
+            "format": "json",
+            "keep_alive": "5m",
+            "options": [
+                "temperature": 0.15
+            ],
+            "messages": [
+                ["role": "system", "content": systemPrompt],
+                ["role": "user", "content": userContent]
+            ]
+        ]
+        if localLLMConfig.instantNoThinkMode {
+            body["think"] = false
+        }
+
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let message = json["message"] as? [String: Any],
+              let content = message["content"] as? String else {
+            throw TranslationServiceError.invalidResponseFormat("Ollama (\(chosenModel))")
+        }
+
+        let cleaned = stripThinkTags(content)
+        if let contentData = cleaned.data(using: .utf8),
+           let parsed = try? JSONSerialization.jsonObject(with: contentData) as? [String: Any] {
+            let zh = (parsed["chinese"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmed
+            let tr = (parsed["translation"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let safeZh = (!zh.isEmpty && zh.count <= max(trimmed.count * 2 + 12, 24)) ? zh : trimmed
+            return (safeZh, tr)
+        }
+        throw TranslationServiceError.invalidResponseFormat("Ollama (\(chosenModel))")
     }
 
     static func stripThinkTags(_ raw: String) -> String {

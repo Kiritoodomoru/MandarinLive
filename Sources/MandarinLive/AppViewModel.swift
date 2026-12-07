@@ -61,6 +61,10 @@ final class AppViewModel: ObservableObject {
         didSet {
             guard translationSettings != oldValue else { return }
             translationSettings.save()
+            if translationSettings.primaryProvider == .off {
+                liveTranslation = ""
+            }
+            Task { await syncOllamaLifecycle() }
         }
     }
     @Published var speechSettings: SpeechRecognitionSettings = SpeechRecognitionSettings.load() {
@@ -71,6 +75,7 @@ final class AppViewModel: ObservableObject {
             if isListening && speechSettings.engine != oldValue.engine {
                 restartRecognitionOnly()
             }
+            Task { await syncOllamaLifecycle() }
         }
     }
     @Published var lastUsedProvider: TranslationProvider?
@@ -124,6 +129,17 @@ final class AppViewModel: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
+        // Ensure Ollama is shut down cleanly and synchronously when MandarinLive quits
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.qwenManager.shutdownOllamaOnAppQuit()
+            }
+        }
+
         Task {
             await refreshSourcesAndPermissions()
             await bootstrapLocalQwen()
@@ -131,23 +147,39 @@ final class AppViewModel: ObservableObject {
         autoUpdater.scheduleLaunchCheckIfEnabled()
     }
 
+    /// True only when the user has actively selected Ollama/Qwen3 for speech recognition or translation.
+    var isOllamaNeeded: Bool {
+        let translationUsesOllama = (translationSettings.primaryProvider == .localLLM
+            || translationSettings.effectiveFallback == .localLLM)
+            && translationSettings.localLLM.preset == .ollama
+        let speechUsesQwen = (speechSettings.engine == .appleWithLocalQwen)
+        return translationUsesOllama || speechUsesQwen
+    }
+
     func bootstrapLocalQwen() async {
+        await syncOllamaLifecycle()
+    }
+
+    /// Wakes Ollama ONLY when Qwen3/Ollama is selected, and shuts it down when not needed.
+    func syncOllamaLifecycle() async {
         let baseURL = translationSettings.localLLM.baseURL
         await qwenManager.refreshStatus(baseURL: baseURL)
 
-        let usesLocalQwen = translationSettings.primaryProvider == .localLLM
-            || translationSettings.effectiveFallback == .localLLM
-            || speechSettings.engine == .appleWithLocalQwen
-
-        if usesLocalQwen && !qwenManager.status.isRunning && qwenManager.autoStartOllama {
-            await qwenManager.ensureRunning(baseURL: baseURL)
-        }
-
-        // Auto-select downloaded Qwen model (e.g. qwen3:4b) if current model isn't installed
-        if !qwenManager.installedModels.isEmpty,
-           !qwenManager.isModelInstalled(translationSettings.localLLM.model),
-           let preferred = qwenManager.preferredQwenModel {
-            translationSettings.localLLM.model = preferred
+        if isOllamaNeeded {
+            if !qwenManager.status.isRunning && qwenManager.autoStartOllama {
+                await qwenManager.ensureRunning(baseURL: baseURL)
+            }
+            // Auto-select downloaded Qwen model (e.g. qwen3:4b) if current model isn't installed
+            if !qwenManager.installedModels.isEmpty,
+               !qwenManager.isModelInstalled(translationSettings.localLLM.model),
+               let preferred = qwenManager.preferredQwenModel {
+                translationSettings.localLLM.model = preferred
+            }
+        } else {
+            // Do not keep Ollama awake when it is not selected
+            if qwenManager.status.isRunning && qwenManager.autoShutdownOllama {
+                await qwenManager.shutdownOllama(baseURL: baseURL)
+            }
         }
     }
 
@@ -307,11 +339,8 @@ final class AppViewModel: ObservableObject {
             }
         }
 
-        // Ensure local Ollama is running in background if Qwen3 is used for ASR or Translation
-        let needsLocalQwen = speechSettings.engine == .appleWithLocalQwen
-            || translationSettings.primaryProvider == .localLLM
-            || translationSettings.effectiveFallback == .localLLM
-        if needsLocalQwen && !qwenManager.status.isRunning && qwenManager.autoStartOllama {
+        // Wake local Ollama ONLY if Qwen3/Ollama is selected
+        if isOllamaNeeded && !qwenManager.status.isRunning && qwenManager.autoStartOllama {
             let baseURL = translationSettings.localLLM.baseURL
             Task { await qwenManager.ensureRunning(baseURL: baseURL) }
         }
@@ -420,6 +449,7 @@ final class AppViewModel: ObservableObject {
     }
 
     private func translateAndStore(text: String, entryID: UUID?) async {
+        guard translationSettings.primaryProvider != .off else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
@@ -469,6 +499,10 @@ final class AppViewModel: ObservableObject {
     }
 
     private func scheduleLiveTranslation(for text: String) {
+        guard translationSettings.primaryProvider != .off else {
+            liveTranslation = ""
+            return
+        }
         // For AI API or Local LLM, respect user preference on whether to translate live partial captions
         if translationSettings.primaryProvider != .apple && !translationSettings.translateLivePartialsForLLM {
             return
@@ -487,9 +521,42 @@ final class AppViewModel: ObservableObject {
 
     func selectPrimaryProvider(_ provider: TranslationProvider) {
         translationSettings.primaryProvider = provider
-        // If fallback was set to the newly selected primary, clear fallback or switch to Apple
-        if translationSettings.fallbackProvider.asProvider == provider {
+        if provider == .off {
+            translationSettings.fallbackProvider = .none
+            liveTranslation = ""
+        } else if translationSettings.fallbackProvider.asProvider == provider {
             translationSettings.fallbackProvider = (provider == .apple) ? .none : .apple
+        }
+        lastUsedFallback = false
+        lastFallbackReason = nil
+    }
+
+    enum QuickPreset {
+        case recognitionOnly
+        case appleFastLive
+        case qwenRecognitionOnly
+        case qwenRecognitionAndTranslation
+    }
+
+    func applyQuickPreset(_ preset: QuickPreset) {
+        switch preset {
+        case .recognitionOnly:
+            speechSettings.engine = .appleSpeech
+            translationSettings.primaryProvider = .off
+            translationSettings.fallbackProvider = .none
+        case .appleFastLive:
+            speechSettings.engine = .appleSpeech
+            translationSettings.primaryProvider = .apple
+            translationSettings.fallbackProvider = .none
+        case .qwenRecognitionOnly:
+            speechSettings.engine = .appleWithLocalQwen
+            translationSettings.primaryProvider = .off
+            translationSettings.fallbackProvider = .none
+        case .qwenRecognitionAndTranslation:
+            speechSettings.engine = .appleWithLocalQwen
+            translationSettings.localLLM.preset = .ollama
+            translationSettings.primaryProvider = .localLLM
+            translationSettings.fallbackProvider = .apple
         }
         lastUsedFallback = false
         lastFallbackReason = nil
@@ -520,6 +587,8 @@ final class AppViewModel: ObservableObject {
         let primary = translationSettings.primaryProvider
         var detail: String
         switch primary {
+        case .off:
+            return "Recognition Only (No Translation)"
         case .apple:
             detail = "Apple Translation"
         case .aiAPI:
@@ -566,19 +635,60 @@ final class AppViewModel: ObservableObject {
         if speechSettings.engine == .appleWithLocalQwen {
             let entryID = entry.id
             let currentDialect = dialect
+            let currentTarget = targetLanguage
+            let currentPrimary = translationSettings.primaryProvider
             let localConfig = translationSettings.localLLM
             let modelOverride = speechSettings.qwenModelOverride
             let timeout = translationSettings.requestTimeoutSeconds
 
             Task { [weak self] in
                 guard let self else { return }
+
+                if !self.qwenManager.status.isRunning && self.qwenManager.autoStartOllama {
+                    await self.qwenManager.ensureRunning(baseURL: localConfig.baseURL)
+                }
+
+                // Single-pass optimization when Qwen3 (Ollama) is selected for BOTH recognition and translation
+                if currentPrimary == .localLLM && localConfig.preset == .ollama {
+                    do {
+                        let result = try await QwenTranscriptRefiner.refineAndTranslate(
+                            rawTranscript: text,
+                            dialect: currentDialect,
+                            targetLanguage: currentTarget,
+                            localLLMConfig: localConfig,
+                            modelOverride: modelOverride,
+                            timeout: timeout
+                        )
+                        if let idx = self.entries.firstIndex(where: { $0.id == entryID }) {
+                            if result.refinedChinese != self.entries[idx].chinese {
+                                self.entries[idx].chinese = result.refinedChinese
+                                self.entries[idx].tokens = PinyinConverter.tokenize(result.refinedChinese, dialect: currentDialect)
+                                self.entries[idx].pinyinFull = PinyinConverter.fullPinyin(for: result.refinedChinese)
+                            }
+                            self.entries[idx].recognizedBy = "Qwen3 ASR"
+                            if !result.translation.isEmpty {
+                                self.entries[idx].translation = result.translation
+                                self.entries[idx].translatedBy = "Qwen3 LLM"
+                                self.lastUsedProvider = .localLLM
+                                self.lastUsedFallback = false
+                                return
+                            }
+                        }
+                    } catch {
+                        // Fall through to standard router (which will trigger configured fallback if any)
+                    }
+                    if let idx = self.entries.firstIndex(where: { $0.id == entryID }) {
+                        self.entries[idx].recognizedBy = "Apple Speech"
+                    }
+                    self.translationContinuation?.yield(TranslationJob(entryID: entryID, text: text))
+                    return
+                }
+
+                // Recognition-only refinement (either No Translation, or using Apple/AI API for translation)
                 var finalChinese = text
                 var refinedByQwen = false
 
                 do {
-                    if !self.qwenManager.status.isRunning && self.qwenManager.autoStartOllama {
-                        await self.qwenManager.ensureRunning(baseURL: localConfig.baseURL)
-                    }
                     let refined = try await QwenTranscriptRefiner.refine(
                         rawTranscript: text,
                         dialect: currentDialect,
@@ -602,9 +712,12 @@ final class AppViewModel: ObservableObject {
                     }
                     self.entries[idx].recognizedBy = refinedByQwen ? "Qwen3 ASR" : "Apple Speech"
                 }
-                self.translationContinuation?.yield(TranslationJob(entryID: entryID, text: finalChinese))
+
+                if currentPrimary != .off {
+                    self.translationContinuation?.yield(TranslationJob(entryID: entryID, text: finalChinese))
+                }
             }
-        } else {
+        } else if translationSettings.primaryProvider != .off {
             translationContinuation?.yield(TranslationJob(entryID: entry.id, text: text))
         }
     }

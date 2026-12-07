@@ -133,7 +133,16 @@ struct TranslationSettingsView: View {
 
                     Spacer()
 
-                    if !qwenManager.status.isRunning && qwenManager.ollamaBinaryPath != nil {
+                    if qwenManager.status.isRunning {
+                        Button {
+                            Task { await qwenManager.shutdownOllama(baseURL: draft.localLLM.baseURL) }
+                        } label: {
+                            Label("Shut Down Ollama", systemImage: "power")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(qwenManager.isBusy)
+                    } else if qwenManager.ollamaBinaryPath != nil {
                         Button {
                             Task { await qwenManager.startOllamaServer(baseURL: draft.localLLM.baseURL) }
                         } label: {
@@ -154,7 +163,11 @@ struct TranslationSettingsView: View {
                     .disabled(qwenManager.isBusy)
                 }
 
-                Toggle("Automatically start local Ollama server when needed", isOn: $qwenManager.autoStartOllama)
+                Toggle("Only wake Ollama when Qwen3 is selected (auto-start on demand)", isOn: $qwenManager.autoStartOllama)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+
+                Toggle("Automatically shut down Ollama when unused or when MandarinLive quits", isOn: $qwenManager.autoShutdownOllama)
                     .toggleStyle(.checkbox)
                     .font(.caption)
 
@@ -430,32 +443,45 @@ struct TranslationSettingsView: View {
                         }
                         .labelsHidden()
                         .onChange(of: draft.primaryProvider) { _, newValue in
-                            if draft.fallbackProvider.asProvider == newValue {
+                            if newValue == .off {
+                                draft.fallbackProvider = .none
+                            } else if draft.fallbackProvider.asProvider == newValue {
                                 draft.fallbackProvider = (newValue == .apple) ? .none : .apple
                             }
                         }
                     }
 
-                    Image(systemName: "arrow.right")
-                        .foregroundStyle(.secondary)
-                        .padding(.top, 16)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("Fallback Service (if Primary fails)")
-                            .font(.caption.weight(.medium))
+                    if draft.primaryProvider != .off {
+                        Image(systemName: "arrow.right")
                             .foregroundStyle(.secondary)
-                        Picker("Fallback Service", selection: $draft.fallbackProvider) {
-                            ForEach(FallbackProvider.allCases) { fb in
-                                if fb.asProvider != draft.primaryProvider {
-                                    Text(fb.displayName).tag(fb)
+                            .padding(.top, 16)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Fallback Service (if Primary fails)")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(.secondary)
+                            Picker("Fallback Service", selection: $draft.fallbackProvider) {
+                                ForEach(FallbackProvider.allCases) { fb in
+                                    if fb.asProvider != draft.primaryProvider {
+                                        Text(fb.displayName).tag(fb)
+                                    }
                                 }
                             }
+                            .labelsHidden()
                         }
-                        .labelsHidden()
                     }
                 }
 
-                if let fb = draft.effectiveFallback {
+                if draft.primaryProvider == .off {
+                    HStack(spacing: 6) {
+                        Image(systemName: "waveform")
+                            .foregroundStyle(.secondary)
+                            .font(.caption)
+                        Text("Translation is **Off** — MandarinLive will only display Chinese characters and tone-colored Pinyin with zero translation overhead.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let fb = draft.effectiveFallback {
                     HStack(spacing: 6) {
                         Image(systemName: "checkmark.shield")
                             .foregroundStyle(.green)
